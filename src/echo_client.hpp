@@ -1,0 +1,46 @@
+#pragma once
+
+#include "connection.hpp"
+
+#include <algorithm>
+#include <memory>
+#include <random>
+#include <vector>
+
+class EchoClient {
+public:
+  EchoClient(std::unique_ptr<IConnection> connection, size_t iterations,
+             size_t msgSize, size_t randomSeed)
+      : _connection(std::move(connection)), _iterations(iterations),
+        _msgSize(msgSize), gen(randomSeed) {}
+
+  using Buffer = std::vector<std::byte>;
+
+  Buffer generateMessage() {
+    Buffer msg(_msgSize);
+    std::uniform_int_distribution<unsigned short> dist(0, 255);
+    std::generate(msg.begin(), msg.end(),
+                  [this, &dist] { return static_cast<std::byte>(dist(gen)); });
+    return msg;
+  }
+
+  bool run() {
+    for (size_t i = 0; i < _iterations; ++i) {
+      auto msg = generateMessage();
+      _connection->write(msg);
+
+      Buffer result(_msgSize);
+      _connection->read(result);
+      if (result != msg) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+private:
+  std::unique_ptr<IConnection> _connection;
+  size_t _iterations;
+  size_t _msgSize;
+  std::mt19937 gen;
+};
