@@ -1,17 +1,30 @@
 #pragma once
 
+#include "common.hpp"
+
+#include <cstddef>
 #include <span>
 
 class IConnection {
 public:
-  virtual bool write(std::span<const std::byte> payload) = 0;
-  virtual size_t readSome(std::span<std::byte> buf) = 0;
-  virtual bool read(std::span<std::byte> buf) {
+  virtual Result<void> write(std::span<const std::byte> buf) = 0;
+  virtual Result<size_t> readSome(std::span<std::byte> buf) = 0;
+  virtual Result<void> read(std::span<std::byte> buf) {
     while (!buf.empty()) {
-      size_t received = readSome(buf);
-      buf = buf.subspan(received);
+      auto received = readSome(buf);
+      if (received) {
+        buf = buf.subspan(*received);
+      } else {
+        return std::unexpected(received.error());
+      }
     }
-    return true;
+    return {};
   }
-  virtual ~IConnection() = 0;
+  IConnection() = default;
+  IConnection(const IConnection &) = delete;
+  IConnection &operator=(const IConnection &) = delete;
+  IConnection(IConnection &&) = delete;
+  IConnection &operator=(IConnection &&) = delete;
+
+  virtual ~IConnection() = default;
 };
