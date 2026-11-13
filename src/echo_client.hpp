@@ -9,7 +9,7 @@
 
 class EchoClient {
 public:
-  EchoClient(std::unique_ptr<IConnection> connection, size_t iterations,
+  EchoClient(std::unique_ptr<Connection> connection, size_t iterations,
              size_t msgSize, size_t randomSeed)
       : _connection(std::move(connection)), _iterations(iterations),
         _msgSize(msgSize), gen(randomSeed) {}
@@ -27,11 +27,12 @@ public:
   bool run() {
     for (size_t i = 0; i < _iterations; ++i) {
       auto msg = generateMessage();
-      _connection->write(msg);
+      if (!_connection->write(msg)) {
+        return false;
+      }
 
       Buffer result(_msgSize);
-      _connection->read(result);
-      if (result != msg) {
+      if (!_connection->read(result) || result != msg) {
         return false;
       }
     }
@@ -39,7 +40,7 @@ public:
   }
 
 private:
-  std::unique_ptr<IConnection> _connection;
+  std::unique_ptr<Connection> _connection;
   size_t _iterations;
   size_t _msgSize;
   std::mt19937 gen;

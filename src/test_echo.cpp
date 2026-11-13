@@ -7,10 +7,10 @@
 #include <print>
 
 int main() {
-  auto clientConnection =
-      std::make_unique<TcpConnection>("127.0.0.1", 25000, "127.0.0.1", 25001);
-  auto serverConnection =
-      std::make_unique<TcpConnection>("127.0.0.1", 25001, "127.0.0.1", 25000);
+  auto clientAddress = Address{"127.0.0.1", 25001};
+  auto serverAddress = Address{"127.0.0.1", 25000};
+  auto clientConnection = Connection::make(clientAddress, serverAddress);
+  auto serverConnection = Connection::make(serverAddress, clientAddress);
   size_t msgSize = 15;
   size_t iters = 10;
   size_t seed = 42;

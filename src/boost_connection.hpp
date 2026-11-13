@@ -6,7 +6,7 @@
 
 #include <string>
 
-class TcpConnection : public IConnection {
+class TcpConnection : public Connection {
 public:
   TcpConnection(const std::string &localAddress, unsigned short localPort,
                 const std::string &remoteAddress, unsigned short remotePort)
@@ -14,7 +14,7 @@ public:
         _acceptor(_context, {boost::asio::ip::make_address(localAddress),
                              localPort}) {}
 
-  bool write(std::span<const std::byte> payload) override {
+  Result<void> write(std::span<const std::byte> payload) override {
     if (!payload.empty()) {
       if (!_outgoing.is_open()) {
         _outgoing.connect(_remote);
@@ -22,7 +22,7 @@ public:
       boost::asio::write(_outgoing,
                          boost::asio::buffer(payload.data(), payload.size()));
     }
-    return true;
+    return {};
   }
 
   Result<size_t> readSome(std::span<std::byte> buf) override {
