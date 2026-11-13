@@ -15,6 +15,10 @@ public:
   using Buffer = std::vector<std::byte>;
 
   bool run() {
+    if (!_connection->open()) {
+      return false;
+    }
+
     for (size_t i = 0; i < _iterations; ++i) {
       Buffer msg(_msgSize);
       if (!_connection->read(msg) || !_connection->write(msg)) {

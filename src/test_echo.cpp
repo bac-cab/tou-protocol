@@ -1,4 +1,3 @@
-#include "boost_connection.hpp"
 #include "echo_client.hpp"
 #include "echo_server.hpp"
 
@@ -17,10 +16,8 @@ int main() {
   EchoClient client(std::move(clientConnection), iters, msgSize, seed);
   EchoServer server(std::move(serverConnection), iters, msgSize);
 
-  std::future<bool> clientResult =
-      std::async(std::launch::async, &EchoClient::run, &client);
-  std::future<bool> serverResult =
-      std::async(std::launch::async, &EchoServer::run, &server);
+  std::future<bool> clientResult = std::async(std::launch::async, &EchoClient::run, &client);
+  std::future<bool> serverResult = std::async(std::launch::async, &EchoServer::run, &server);
 
   if (clientResult.get() && serverResult.get()) {
     std::println("Success!");

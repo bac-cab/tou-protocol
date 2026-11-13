@@ -1,7 +1,9 @@
 #include <cassert>
 #include <chrono>
+#include <iostream>
 #include <memory>
 #include <random>
+#include <thread>
 
 #include "connection.hpp"
 #include "packet.hpp"
@@ -55,7 +57,7 @@ public:
     return payload.size();
   }
 
-  Result<void> open() {
+  Result<void> open() override {
     if (auto result = _udpSocket.bind(_config.source); !result) {
       return result;
     }
@@ -92,7 +94,7 @@ public:
     return std::unexpected(std::make_error_code(std::errc::timed_out));
   }
 
-  ~TouConnection() override;
+  ~TouConnection() override = default;
 
 private:
   Result<void> sendSegment(std::span<const std::byte> msg) {
@@ -199,13 +201,6 @@ private:
 
 } // namespace tou
 
-std::unique_ptr<Connection> Connection::make() {
-  auto connection = std::make_unique<tou::TouConnection>(tou::Config());
-  if (!connection) {
-    return nullptr;
-  }
-  if (!connection->open()) {
-    return nullptr;
-  }
-  return connection;
+std::unique_ptr<Connection> Connection::make(Address source, Address dest) {
+  return std::make_unique<tou::TouConnection>(tou::Config{.source = source, .destination = dest});
 }

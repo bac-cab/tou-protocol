@@ -3,6 +3,7 @@
 #include "connection.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <memory>
 #include <random>
 #include <vector>
@@ -25,6 +26,14 @@ public:
   }
 
   bool run() {
+    std::cerr << "client start" << std::endl;
+    auto result = _connection->open();
+    if (!result) {
+      std::cerr << "connection fail" << std::endl;
+      std::cerr << result.error() << std::endl;
+      return false;
+    }
+
     for (size_t i = 0; i < _iterations; ++i) {
       auto msg = generateMessage();
       if (!_connection->write(msg)) {

@@ -9,8 +9,8 @@ struct Config {
   Address destination;
   size_t maxSegmentSize = 1460;
   size_t windowSize = 100;
-  size_t maxRetries = 10;
-  Duration timeout = std::chrono::milliseconds{1000};
+  size_t maxRetries = 5;
+  Duration timeout = std::chrono::milliseconds{100};
 };
 
 } // namespace tou
