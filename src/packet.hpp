@@ -2,6 +2,10 @@
 
 #include "common.hpp"
 
+#include <cstddef>
+#include <span>
+#include <vector>
+
 namespace tou {
 
 const size_t kHeaderSize = 24;
