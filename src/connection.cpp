@@ -1,8 +1,9 @@
 #include <cassert>
 #include <chrono>
+#include <expected>
 #include <memory>
 #include <random>
-#include <thread>
+#include <print>
 
 #include "connection.hpp"
 #include "packet.hpp"
@@ -33,18 +34,18 @@ public:
   Result<size_t> readSome(std::span<std::byte> buf) override {
     size_t retries = 0;
     while (_ackNum <= _lastConsumed && retries <= _config.maxRetries) {
-      auto packet = receivePacket(_config.timeout);
-      if (!packet && packet.error() == std::errc::timed_out) {
-        if (auto result = sendAck(); !result) {
-          return std::unexpected(result.error());
+      auto received = receivePacket(_config.timeout);
+      if (!received && received.error() == std::errc::timed_out) {
+        if (auto sent = resendLatest(); !sent) {
+          return std::unexpected(sent.error());
         }
         ++retries;
         continue;
       }
-      if (!packet) {
-        return std::unexpected(packet.error());
+      if (!received) {
+        return std::unexpected(received.error());
       }
-      if (auto result = handlePacket(*packet); !result) {
+      if (auto result = handlePacket(*received); !result) {
         return std::unexpected(result.error());
       }
     }
@@ -53,8 +54,10 @@ public:
     }
 
     auto &payload = _recvBuf[(++_lastConsumed) % _config.windowSize];
-    std::copy(payload.begin(), payload.end(), buf.begin());
-    return payload.size();
+    auto payloadSize = payload.size();
+    std::ranges::copy(payload, buf.begin());
+    payload.clear();
+    return payloadSize;
   }
 
   Result<void> open() override {
@@ -105,12 +108,7 @@ private:
       auto result = receivePacket(timeToDeadline())
                         .and_then([this](auto &&packet) { return handlePacket(packet); });
       if (!result && result.error() == std::errc::timed_out) {
-        Packet packet{.syn = false,
-                      .ack = true,
-                      .ackNum = _ackNum,
-                      .seqNum = _lastAcked + 1,
-                      .payload = _sendBuf[(_lastAcked + 1) % _config.windowSize]};
-        if (auto result = sendPacket(packet); !result) {
+        if (auto sent = resendLatest(); !sent) {
           return result;
         }
         updateDeadline();
@@ -133,10 +131,8 @@ private:
   Result<void> sendPacket(const Packet &packet) {
     auto bytes = serialize(packet);
     auto result = _udpSocket.sendTo(_config.destination, bytes);
-#ifdef TOU_DEBUG_TRACE
-    tracePacket(_config.source, _config.destination, "TX", &packet, bytes.size(),
+    tracePacket(_config.source, _config.destination, "send", &packet, bytes.size(),
                 result ? std::error_code{} : result.error());
-#endif
     return result;
   }
 
@@ -144,22 +140,22 @@ private:
     std::vector<std::byte> bytes(kHeaderSize + _config.maxSegmentSize);
     auto result = _udpSocket.receiveSome(bytes, timeout);
     if (!result) {
-#ifdef TOU_DEBUG_TRACE
-      tracePacket(_config.source, _config.destination, "RX", nullptr, 0, result.error());
-#endif
       return std::unexpected(result.error());
     }
     auto packet = deserialize({bytes.data(), *result});
-#ifdef TOU_DEBUG_TRACE
-    tracePacket(_config.source, _config.destination, "RX", packet ? &*packet : nullptr,
+    tracePacket(_config.source, _config.destination, "recv", packet ? &*packet : nullptr,
                 *result, packet ? std::error_code{} : packet.error());
-#endif
     return packet;
   }
 
   Result<void> handlePacket(const Packet &packet) {
     if (packet.syn && !packet.ack) {
       return sendAck(/*syn=*/true);
+    }
+    if (packet.ack && packet.seqNum <= _ackNum && !packet.payload.empty()) {
+      if (auto sent = sendAck(); !sent) {
+        return std::unexpected(sent.error());
+      }
     }
     if (packet.seqNum > _ackNum &&
         packet.seqNum <= _lastConsumed + _config.windowSize &&
@@ -181,6 +177,45 @@ private:
     return {};
   }
 
+  Result<void> resendLatest() {
+    auto seqNum = std::min(_lastAcked + 1, _seqNum);
+    Packet latest{.syn = false,
+                  .ack = true,
+                  .ackNum = _ackNum,
+                  .seqNum = seqNum,
+                  .payload = _sendBuf[seqNum % _config.windowSize]};
+    return sendPacket(latest);
+  }
+
+  // Finish gracefully, ensuring the other side receives all the packets sent so far
+  Result<void> close() override {
+    Packet fin{.syn = false, .ack = true, .fin = true, .ackNum = _ackNum, .seqNum = _seqNum, .payload = {}};
+    if (auto sent = sendPacket(fin); !sent) {
+      return std::unexpected(sent.error());
+    }
+    size_t retries = 0;
+    while (retries <= _config.maxRetries) {
+      auto received = receivePacket(_config.timeout);
+      if (!received && received.error() == std::errc::timed_out) {
+        if (auto sent = sendPacket(fin); !sent) {
+          return std::unexpected(sent.error());
+        }
+        ++retries;
+        continue;
+      }
+      if (!received) {
+        return std::unexpected(received.error());
+      }
+      if (received->fin && received->ack) {
+        return {};
+      }
+      if (auto result = handlePacket(*received); !result) {
+        return std::unexpected(result.error());
+      }
+    }
+    return std::unexpected(std::make_error_code(std::errc::timed_out));
+  }
+
   Result<void> sendAck(bool syn = false) {
     Packet packet{.syn = syn, .ack = true, .ackNum = _ackNum, .seqNum = _seqNum, .payload = {}};
     if (auto result = sendPacket(packet); !result) {
@@ -198,8 +233,6 @@ private:
     _ackDeadline = std::chrono::steady_clock::now() +
                    std::chrono::ceil<std::chrono::steady_clock::duration>(_config.timeout);
   }
-
-  size_t ackWindow() const;
 
   // Largest number such that we received all packets up to that number
   size_t _ackNum{0};

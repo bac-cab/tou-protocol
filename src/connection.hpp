@@ -10,6 +10,7 @@ public:
   static std::unique_ptr<Connection> make(Address source, Address dest);
 
   virtual Result<void> open() = 0;
+  virtual Result<void> close() = 0;
   virtual Result<void> write(std::span<const std::byte> buf) = 0;
   virtual Result<size_t> readSome(std::span<std::byte> buf) = 0;
   virtual Result<void> read(std::span<std::byte> buf) {

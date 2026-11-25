@@ -1,6 +1,5 @@
 #pragma once
 
-#ifdef TOU_DEBUG_TRACE
 
 #include "packet.hpp"
 
@@ -15,6 +14,7 @@ namespace tou {
 inline void tracePacket(const Address &local, const Address &peer,
                         const char *direction, const Packet *packet,
                         size_t bytes, std::error_code error = {}) {
+#ifdef TOU_DEBUG_TRACE
   static const auto start = std::chrono::steady_clock::now();
   const auto elapsed = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - start).count();
@@ -27,9 +27,13 @@ inline void tracePacket(const Address &local, const Address &peer,
     out << " syn=" << packet->syn << " ack=" << packet->ack
         << " seq=" << packet->seqNum << " ackNum=" << packet->ackNum
         << " payload=" << packet->payload.size() << " hex=";
-    for (auto byte : packet->payload) {
+    constexpr size_t hexLimit = 15;
+    for (size_t i = 0; i < hexLimit && i < packet->payload.size(); ++i) {
       out << std::hex << std::setfill('0') << std::setw(2)
-          << std::to_integer<unsigned int>(byte);
+          << std::to_integer<unsigned int>(packet->payload[i]);
+    }
+    if (packet->payload.size() > hexLimit) {
+      out << "...";
     }
     out << std::dec;
   }
@@ -40,8 +44,8 @@ inline void tracePacket(const Address &local, const Address &peer,
     out << " result=ok";
   }
   out << '\n';
+#endif
 }
 
 } // namespace tou
 
-#endif

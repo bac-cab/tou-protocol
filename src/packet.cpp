@@ -15,7 +15,7 @@ std::vector<std::byte> serialize(const Packet &seg) {
     }
   };
 
-  write8(seg.syn + (seg.ack << 1));
+  write8(seg.syn + (seg.ack << 1) + (seg.fin << 2));
   write8(seg.ackNum);
   write8(seg.seqNum);
 
@@ -39,8 +39,9 @@ Result<Packet> deserialize(std::span<const std::byte> data) {
     return result;
   };
   auto flags = get8();
-  result.syn = flags & 1;
-  result.ack = flags & 2;
+  result.syn = flags & 0x1;
+  result.ack = flags & 0x10;
+  result.fin = flags & 0x100;
   result.ackNum = get8();
   result.seqNum = get8();
   result.payload.insert_range(result.payload.end(), data);

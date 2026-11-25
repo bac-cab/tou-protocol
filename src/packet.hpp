@@ -13,6 +13,7 @@ const size_t kHeaderSize = 24;
 struct Packet {
   bool syn;
   bool ack;
+  bool fin;
   size_t ackNum;
   size_t seqNum;
   std::vector<std::byte> payload;
