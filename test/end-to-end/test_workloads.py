@@ -1,4 +1,4 @@
-"""Loopback echo tests, with the seeded Linux netem matrix run as root."""
+"""Protocol workloads over loopback, with seeded Linux netem cases run as root."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,7 +24,7 @@ class Case:
     loss: float = 0
     duplicate: float = 0
     reorder: float = 0
-    delay_ms: int = 10
+    delay_ms: float = 10
     seed: int = 42
 
 
@@ -42,27 +42,33 @@ def cases():
         yield Case(f"large_message-{size}", 2, size, 180, 2, 2, 1)
 
 
-def find_echo_binaries(build, current):
+def find_binaries(*names):
+    build = Path(__file__).resolve().parents[2] / "build"
+    current = Path.cwd()
     preferred = [build / "debug", build / "release", build]
     if current.is_relative_to(build):
         preferred.insert(0, current)
-    for directory in [*preferred, *(p.parent for p in sorted(build.rglob("echo_client")))]:
-        client, server = directory / "echo_client", directory / "echo_server"
-        if all(p.is_file() and os.access(p, os.X_OK) for p in (client, server)):
-            return client, server
-    raise FileNotFoundError(
-        f"Could not find executable echo_client and echo_server together under {build}. "
-        "Run: cmake -S . -B build/debug && cmake --build build/debug --target echo_client echo_server"
+    for directory in [*preferred, *(p.parent for p in sorted(build.rglob(names[0])))]:
+        paths = tuple(directory / name for name in names)
+        if all(path.is_file() and os.access(path, os.X_OK) for path in paths):
+            return paths
+    targets = " ".join(names)
+    pytest.fail(
+        f"Could not find executables ({targets}) in the same directory under {build}. "
+        f"Run: cmake -S . -B build/debug && cmake --build build/debug --target {targets}",
+        pytrace=False,
     )
 
 
 @pytest.fixture(scope="session")
 def echo_binaries():
-    build = Path(__file__).resolve().parents[2] / "build"
-    try:
-        return find_echo_binaries(build, Path.cwd())
-    except FileNotFoundError as error:
-        pytest.fail(str(error), pytrace=False)
+    return find_binaries("echo_client", "echo_server")
+
+
+@pytest.fixture(scope="session")
+def parallel_binary():
+    (binary,) = find_binaries("parallel_client_server")
+    return str(binary)
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +82,7 @@ def cleanup_on_sigterm():
 
 def netem_command(case):
     return ["tc", "qdisc", "add", "dev", "lo", "root", "netem",
-            "delay", f"{case.delay_ms}ms", "loss", f"{case.loss:g}%",
+            "delay", f"{case.delay_ms:g}ms", "loss", f"{case.loss:g}%",
             "duplicate", f"{case.duplicate:g}%", "reorder", f"{case.reorder:g}%",
             "seed", str(case.seed)]
 
@@ -120,14 +126,24 @@ def run_pair(prefix, commands, directory, timeout):
             process.wait()
 
 
-def check_echo(case, binaries, directory, prefix=()):
+def echo_commands(case, binaries):
     client, server = map(str, binaries)
     common = [str(case.iterations), str(case.msg_size)]
-    # Start the server first; the protocol handles startup races.
-    commands = [
+    return [
         ("server", [server, "25000", "25001", *common]),
         ("client", [client, "25001", "25000", *common, str(case.seed)]),
     ]
+
+
+def parallel_commands(case, binary):
+    common = [str(case.iterations), str(case.msg_size), str(case.seed)]
+    return [
+        ("server", [binary, "25000", "25001", *common]),
+        ("client", [binary, "25001", "25000", *common]),
+    ]
+
+
+def check_workload(case, commands, directory, prefix=()):
     settings = {"commands": dict(commands), "timeout": case.timeout}
     if prefix:
         settings["netem"] = netem_command(case)
@@ -139,11 +155,15 @@ def check_echo(case, binaries, directory, prefix=()):
 @pytest.mark.parametrize("case", [Case("small", 10, 15, 15), Case("segmented", 2, 4096, 15)],
                          ids=lambda case: case.name)
 def test_loopback(case, echo_binaries, tmp_path):
-    check_echo(case, echo_binaries, tmp_path)
+    check_workload(case, echo_commands(case, echo_binaries), tmp_path)
 
 
-@pytest.mark.parametrize("case", list(cases()), ids=lambda case: case.name)
-def test_netem(case, echo_binaries, tmp_path):
+def test_loopback_parallel(parallel_binary, tmp_path):
+    case = Case("parallel", 500, 15, 15)
+    check_workload(case, parallel_commands(case, parallel_binary), tmp_path)
+
+
+def check_netem(case, commands, directory):
     if sys.platform != "linux" or os.geteuid() != 0:
         pytest.skip("netem requires Linux and root with network namespace permissions")
     if any(shutil.which(tool) is None for tool in ("ip", "tc")):
@@ -153,8 +173,26 @@ def test_netem(case, echo_binaries, tmp_path):
     with namespace(name) as prefix:
         subprocess.run(prefix + netem_command(case), check=True)
         try:
-            check_echo(case, echo_binaries, tmp_path, prefix)
+            check_workload(case, commands, directory, prefix)
         finally:
-            with (tmp_path / "qdisc.log").open("w") as stats:
+            with (directory / "qdisc.log").open("w") as stats:
                 subprocess.run(prefix + ["tc", "-s", "qdisc", "show", "dev", "lo"],
                                stdout=stats, stderr=subprocess.STDOUT)
+
+
+@pytest.mark.parametrize("case", list(cases()), ids=lambda case: case.name)
+def test_netem(case, echo_binaries, tmp_path):
+    check_netem(case, echo_commands(case, echo_binaries), tmp_path)
+
+
+@pytest.mark.parametrize("iterations", [10, 100, 500])
+def test_netem_parallel(iterations, parallel_binary, tmp_path):
+    case = Case("parallel", iterations, 15, 60)
+    check_netem(case, parallel_commands(case, parallel_binary), tmp_path)
+
+
+@pytest.mark.parametrize("iterations", [50_000])
+def test_netem_performance(iterations, echo_binaries, tmp_path):
+    # A 10 ms one-way delay alone would take about 1,000 s for this workload.
+    case = Case("performance", iterations, 10, 120, loss=2, duplicate=2, reorder=1, delay_ms=0.1)
+    check_netem(case, echo_commands(case, echo_binaries), tmp_path)

@@ -39,11 +39,14 @@ int main() {
     assert(std::chrono::steady_clock::now() - start >= timeout);
   }
 
-  auto invalidDestination = socket.sendTo({"invalid", 12345}, {});
-  assert(!invalidDestination && invalidDestination.error() == std::errc::invalid_argument);
-  for (size_t port : {size_t{0}, size_t{65536}}) {
-    auto invalid = socket.sendTo({"127.0.0.1", port}, {});
-    assert(!invalid && invalid.error() == std::errc::invalid_argument);
+  for (const auto &destination : {Address{"invalid", 12345},
+                                  Address{"127.0.0.1", 0}, Address{"127.0.0.1", 65536}}) {
+    try {
+      socket.sendTo(destination, {});
+      assert(false && "sendTo accepted an invalid destination");
+    } catch (const std::error_code &error) {
+      assert(error == std::errc::invalid_argument);
+    }
   }
 
   int peer = ::socket(AF_INET, SOCK_DGRAM, 0);
@@ -59,12 +62,12 @@ int main() {
   assert(!occupied.bind(peerAddress));
 
   const std::array payload{std::byte{1}, std::byte{0}, std::byte{255}};
-  assert(socket.sendTo(peerAddress, payload));
+  socket.sendTo(peerAddress, payload);
   std::array<std::byte, 3> sent{};
   assert(recv(peer, sent.data(), sent.size(), MSG_DONTWAIT) == 3);
   assert(sent == payload);
 
-  assert(socket.sendTo({"127.0.0.1", ntohs(address.sin_port)}, {}));
+  socket.sendTo(peerAddress, {});
   // Discover the wrapper's ephemeral address without adding a public socket accessor.
   assert(recvfrom(peer, buffer.data(), buffer.size(), MSG_DONTWAIT,
                   reinterpret_cast<sockaddr *>(&address), &length) == 0);

@@ -12,7 +12,6 @@ public:
   Result<void> bind(Address localAddr);
 
   void sendTo(Address to, std::span<const std::byte> msg);
-  // Finite, nonnegative wait budget; zero checks without waiting.
   Result<size_t> receiveSome(std::span<std::byte> buf, Duration timeout);
 
   ~UdpSocket();
