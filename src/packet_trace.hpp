@@ -1,6 +1,5 @@
 #pragma once
 
-
 #include "packet.hpp"
 
 #include <chrono>
@@ -17,7 +16,8 @@ inline void tracePacket(const Address &local, const Address &peer,
 #ifdef TOU_DEBUG_TRACE
   static const auto start = std::chrono::steady_clock::now();
   const auto elapsed = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - start).count();
+                           std::chrono::steady_clock::now() - start)
+                           .count();
   std::osyncstream out(std::clog);
   out << "[tou] +" << std::fixed << std::setprecision(3) << elapsed
       << "ms local=" << local.ip << ':' << local.port
@@ -25,6 +25,7 @@ inline void tracePacket(const Address &local, const Address &peer,
       << " bytes=" << bytes;
   if (packet) {
     out << " syn=" << packet->syn << " ack=" << packet->ack
+        << " fin=" << packet->fin
         << " seq=" << packet->seqNum << " ackNum=" << packet->ackNum
         << " payload=" << packet->payload.size() << " hex=";
     constexpr size_t hexLimit = 15;
@@ -48,4 +49,3 @@ inline void tracePacket(const Address &local, const Address &peer,
 }
 
 } // namespace tou
-

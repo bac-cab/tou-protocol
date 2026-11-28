@@ -39,9 +39,9 @@ Result<Packet> deserialize(std::span<const std::byte> data) {
     return result;
   };
   auto flags = get8();
-  result.syn = flags & 0x1;
-  result.ack = flags & 0x10;
-  result.fin = flags & 0x100;
+  result.syn = flags & (1 << 0);
+  result.ack = flags & (1 << 1);
+  result.fin = flags & (1 << 2);
   result.ackNum = get8();
   result.seqNum = get8();
   result.payload.insert_range(result.payload.end(), data);

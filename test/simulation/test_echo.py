@@ -133,7 +133,7 @@ def check_echo(case, binaries, directory, prefix=()):
         settings["netem"] = netem_command(case)
     (directory / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     error = run_pair(list(prefix), commands, directory, case.timeout)
-    assert error is None, f"{error}; logs: {directory}"
+    assert error is None, f"{error}; logs: {directory / "client.log"} {directory / "server.log"}"
 
 
 @pytest.mark.parametrize("case", [Case("small", 10, 15, 15), Case("segmented", 2, 4096, 15)],

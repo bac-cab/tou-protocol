@@ -1,15 +1,19 @@
 #include <cassert>
 #include <chrono>
 #include <expected>
+#include <limits>
 #include <memory>
-#include <random>
 #include <print>
+#include <random>
 
+#include "config.hpp"
 #include "connection.hpp"
 #include "packet.hpp"
 #include "packet_trace.hpp"
-#include "protocol.hpp"
 #include "udp_socket.hpp"
+
+using std::chrono::steady_clock;
+using Deadline = steady_clock::time_point;
 
 namespace tou {
 
@@ -32,32 +36,41 @@ public:
   }
 
   Result<size_t> readSome(std::span<std::byte> buf) override {
+    if (buf.empty()) {
+      return 0;
+    }
+
     size_t retries = 0;
-    while (_ackNum <= _lastConsumed && retries <= _config.maxRetries) {
-      auto received = receivePacket(_config.timeout);
-      if (!received && received.error() == std::errc::timed_out) {
-        if (auto sent = resendLatest(); !sent) {
-          return std::unexpected(sent.error());
+    while (_ackNum <= _lastConsumed && retries <= maxRetries()) {
+      auto received = receivePacket(timeToDeadline(_ackDeadline));
+      if (received) {
+        if (auto result = handlePacket(*received); !result) {
+          return std::unexpected(result.error());
         }
+      } else if (received.error() == std::errc::timed_out) {
         ++retries;
-        continue;
-      }
-      if (!received) {
+      } else {
         return std::unexpected(received.error());
       }
-      if (auto result = handlePacket(*received); !result) {
-        return std::unexpected(result.error());
-      }
+
+      retransmitIfNeeded();
     }
-    if (retries > _config.maxRetries) {
+    if (retries > maxRetries()) {
       return std::unexpected(std::make_error_code(std::errc::timed_out));
     }
 
-    auto &payload = _recvBuf[(++_lastConsumed) % _config.windowSize];
+    auto &payload = _recvBuf[(_lastConsumed + 1) % _config.windowSize];
     auto payloadSize = payload.size();
-    std::ranges::copy(payload, buf.begin());
-    payload.clear();
-    return payloadSize;
+    if (payloadSize > buf.size()) {
+      std::copy_n(payload.begin(), buf.size(), buf.begin());
+      payload.erase(payload.begin(), payload.begin() + buf.size());
+      return buf.size();
+    } else {
+      ++_lastConsumed;
+      std::ranges::copy(payload, buf.begin());
+      payload.clear();
+      return payloadSize;
+    }
   }
 
   Result<void> open() override {
@@ -67,31 +80,31 @@ public:
     _seqNum = std::random_device{}();
     Packet hello = {.syn = true, .ack = false, .ackNum = _ackNum, .seqNum = _seqNum, .payload = {}};
     bool receivedSyn = false;
-    for (size_t retry = 0; retry <= _config.maxRetries; ++retry) {
+    for (size_t retry = 0; retry <= maxRetries(); ++retry) {
       if (receivedSyn) {
         hello.ack = true;
         hello.ackNum = _ackNum;
       }
-      if (auto result = sendPacket(hello); !result) {
-        return result;
-      }
 
-      Result<Packet> incoming;
-      while ((incoming = receivePacket(_config.timeout))) {
-        if (incoming->syn) {
+      sendPacket(hello);
+
+      Result<Packet> received;
+      while ((received = receivePacket(_config.timeout))) {
+        if (received->syn) {
           receivedSyn = true;
-          _ackNum = incoming->seqNum;
-          _lastConsumed = incoming->seqNum;
+          _ackNum = received->seqNum;
+          _lastConsumed = received->seqNum;
         }
-        if (auto result = handlePacket(*incoming); !result) {
+        if (auto result = handlePacket(*received); !result) {
           return std::unexpected(result.error());
         }
-        if (receivedSyn && incoming->ack && incoming->ackNum == _seqNum) {
+        if (receivedSyn && received->ack && received->ackNum == _seqNum) {
+          sendAck();
           return {};
         }
       }
-      if (incoming.error() != std::errc::timed_out) {
-        return std::unexpected(incoming.error());
+      if (received.error() != std::errc::timed_out) {
+        return std::unexpected(received.error());
       }
     }
     return std::unexpected(std::make_error_code(std::errc::timed_out));
@@ -104,19 +117,18 @@ private:
     assert(msg.size() <= _config.maxSegmentSize);
 
     size_t retries = 0;
-    while (_seqNum - _lastAcked >= _config.windowSize && retries <= _config.maxRetries) {
-      auto result = receivePacket(timeToDeadline())
+    while (_seqNum - _lastAcked >= _config.windowSize && retries <= maxRetries()) {
+      auto result = receivePacket(timeToDeadline(_ackDeadline))
                         .and_then([this](auto &&packet) { return handlePacket(packet); });
       if (!result && result.error() == std::errc::timed_out) {
-        if (auto sent = resendLatest(); !sent) {
-          return result;
-        }
-        updateDeadline();
         ++retries;
-      }
-      if (!result) {
+      } else if (!result) {
         return std::unexpected(result.error());
       }
+      retransmitIfNeeded();
+    }
+    if (retries > maxRetries()) {
+      return std::unexpected(std::make_error_code(std::errc::timed_out));
     }
 
     _sendBuf[(++_seqNum) % _config.windowSize].assign(msg.begin(), msg.end());
@@ -124,16 +136,20 @@ private:
     // TODO: this is catastrophically many copies
     std::vector<std::byte> payload;
     payload.insert_range(payload.begin(), msg);
-    Packet packet{.syn = false, .ack = true, .ackNum = _ackNum, .seqNum = _seqNum, .payload = std::move(payload)};
-    return sendPacket(packet);
+    Packet packet{.syn = false,
+                  .ack = true,
+                  .fin = false,
+                  .ackNum = _ackNum,
+                  .seqNum = _seqNum,
+                  .payload = std::move(payload)};
+    sendPacket(packet);
+    return {};
   }
 
-  Result<void> sendPacket(const Packet &packet) {
+  void sendPacket(const Packet &packet) {
     auto bytes = serialize(packet);
-    auto result = _udpSocket.sendTo(_config.destination, bytes);
-    tracePacket(_config.source, _config.destination, "send", &packet, bytes.size(),
-                result ? std::error_code{} : result.error());
-    return result;
+    _udpSocket.sendTo(_config.destination, bytes);
+    tracePacket(_config.source, _config.destination, "send", &packet, bytes.size(), std::error_code{});
   }
 
   Result<Packet> receivePacket(Duration timeout) {
@@ -150,12 +166,8 @@ private:
 
   Result<void> handlePacket(const Packet &packet) {
     if (packet.syn && !packet.ack) {
-      return sendAck(/*syn=*/true);
-    }
-    if (packet.ack && packet.seqNum <= _ackNum && !packet.payload.empty()) {
-      if (auto sent = sendAck(); !sent) {
-        return std::unexpected(sent.error());
-      }
+      sendAck(/*syn=*/true);
+      return {};
     }
     if (packet.seqNum > _ackNum &&
         packet.seqNum <= _lastConsumed + _config.windowSize &&
@@ -163,8 +175,11 @@ private:
       _recvBuf[packet.seqNum % _config.windowSize].assign(packet.payload.begin(), packet.payload.end());
     }
     while (!_recvBuf[(_ackNum + 1) % _config.windowSize].empty() &&
-           _ackNum <= _lastConsumed + _config.windowSize) {
+           _ackNum < _lastConsumed + _config.windowSize) {
       ++_ackNum;
+    }
+    if (packet.seqNum <= _lastConsumed + _config.windowSize && !packet.payload.empty()) {
+      sendAck();
     }
 
     if (packet.ackNum > _lastAcked) {
@@ -172,79 +187,133 @@ private:
         return std::unexpected(std::make_error_code(std::errc::protocol_error));
       }
       _lastAcked = packet.ackNum;
-      updateDeadline();
+      _ackDeadline = fromNow(_config.timeout);
+    }
+    if (packet.fin) {
+      if (packet.seqNum == _ackNum + 1) {
+        ++_ackNum;
+        _ackedOthersFin = true;
+      }
+      sendAck();
     }
     return {};
   }
 
-  Result<void> resendLatest() {
-    auto seqNum = std::min(_lastAcked + 1, _seqNum);
-    Packet latest{.syn = false,
-                  .ack = true,
-                  .ackNum = _ackNum,
-                  .seqNum = seqNum,
-                  .payload = _sendBuf[seqNum % _config.windowSize]};
-    return sendPacket(latest);
+  void retransmitIfNeeded() {
+    if (steady_clock::now() > _ackDeadline) {
+      _ackDeadline = fromNow(_config.timeout);
+      if (_lastAcked >= _seqNum) {
+        sendAck();
+      } else {
+        auto seqNum = _lastAcked + 1;
+        Packet latest{.syn = false,
+                      .ack = true,
+                      .fin = false,
+                      .ackNum = _ackNum,
+                      .seqNum = seqNum,
+                      .payload = _sendBuf[seqNum % _config.windowSize]};
+        sendPacket(latest);
+      }
+    }
   }
 
-  // Finish gracefully, ensuring the other side receives all the packets sent so far
   Result<void> close() override {
-    Packet fin{.syn = false, .ack = true, .fin = true, .ackNum = _ackNum, .seqNum = _seqNum, .payload = {}};
-    if (auto sent = sendPacket(fin); !sent) {
-      return std::unexpected(sent.error());
-    }
-    size_t retries = 0;
-    while (retries <= _config.maxRetries) {
-      auto received = receivePacket(_config.timeout);
+    auto receiveUntil = [this](Deadline deadline) -> Result<void> {
+      auto received = receivePacket(timeToDeadline(deadline));
       if (!received && received.error() == std::errc::timed_out) {
-        if (auto sent = sendPacket(fin); !sent) {
-          return std::unexpected(sent.error());
-        }
-        ++retries;
-        continue;
-      }
-      if (!received) {
-        return std::unexpected(received.error());
-      }
-      if (received->fin && received->ack) {
         return {};
       }
-      if (auto result = handlePacket(*received); !result) {
-        return std::unexpected(result.error());
+      return received.and_then([this](const Packet &packet) { return handlePacket(packet); });
+    };
+
+    const auto drainDeadline = fromNow(_config.closingTimeout);
+    while (_lastAcked < _seqNum) {
+      if (steady_clock::now() >= drainDeadline) {
+        return std::unexpected(std::make_error_code(std::errc::timed_out));
+      }
+      if (auto result = receiveUntil(std::min(drainDeadline, _ackDeadline)); !result) {
+        return result;
+      }
+      if (_lastAcked < _seqNum && steady_clock::now() < drainDeadline) {
+        retransmitIfNeeded();
       }
     }
-    return std::unexpected(std::make_error_code(std::errc::timed_out));
-  }
 
-  Result<void> sendAck(bool syn = false) {
-    Packet packet{.syn = syn, .ack = true, .ackNum = _ackNum, .seqNum = _seqNum, .payload = {}};
-    if (auto result = sendPacket(packet); !result) {
-      return std::unexpected(result.error());
+    ++_seqNum;
+    sendFin();
+    const auto finDeadline = fromNow(_config.closingTimeout);
+    auto retryDue = fromNow(_config.timeout);
+    while (_lastAcked < _seqNum || !_ackedOthersFin) {
+      if (steady_clock::now() >= finDeadline) {
+        return std::unexpected(std::make_error_code(std::errc::timed_out));
+      }
+      const auto waitUntil = _lastAcked < _seqNum ? std::min(finDeadline, retryDue) : finDeadline;
+      if (auto result = receiveUntil(waitUntil); !result) {
+        return result;
+      }
+      const auto now = steady_clock::now();
+      if (_lastAcked < _seqNum && now >= retryDue && now < finDeadline) {
+        sendFin();
+        retryDue = fromNow(_config.timeout);
+      }
+    }
+
+    // The peer may still be waiting for our ACK of its FIN.
+    const auto lingerDeadline = fromNow(_config.closingTimeout + _config.timeout);
+    while (steady_clock::now() < lingerDeadline) {
+      if (auto result = receiveUntil(lingerDeadline); !result) {
+        return result;
+      }
     }
     return {};
   }
 
-  Duration timeToDeadline() const {
-    Duration remaining = _ackDeadline - std::chrono::steady_clock::now();
+  void sendFin() {
+    Packet fin{.syn = false,
+               .ack = true,
+               .fin = true,
+               .ackNum = _ackNum,
+               .seqNum = _seqNum,
+               .payload = {}};
+    sendPacket(fin);
+  }
+
+  void sendAck(bool syn = false) {
+    Packet ack{.syn = syn,
+               .ack = true,
+               .fin = false,
+               .ackNum = _ackNum,
+               .seqNum = _seqNum,
+               .payload = {}};
+    sendPacket(ack);
+  }
+
+  static Deadline fromNow(Duration timeout) {
+    return steady_clock::now() + std::chrono::ceil<steady_clock::duration>(timeout);
+  }
+
+  static Duration timeToDeadline(Deadline deadline) {
+    Duration remaining = deadline - steady_clock::now();
     return std::max(Duration::zero(), remaining);
   }
 
-  void updateDeadline() {
-    _ackDeadline = std::chrono::steady_clock::now() +
-                   std::chrono::ceil<std::chrono::steady_clock::duration>(_config.timeout);
+  size_t maxRetries() const {
+    return _config.maxRetries > 0 ? _config.maxRetries : std::numeric_limits<size_t>::max();
   }
 
   // Largest number such that we received all packets up to that number
   size_t _ackNum{0};
   // Number of the last packet written by the user
   size_t _seqNum{0};
-  // Largest sequence number sent to the other party
-  size_t _lastConsumed{0};
   // Largest sequence number consumed by the user
+  size_t _lastConsumed{0};
+  // Largest sequence number acked by peer
   size_t _lastAcked{0};
+  // A peer's fin was received and acked
+  bool _ackedOthersFin{false};
   Config _config{};
   UdpSocket _udpSocket;
-  std::chrono::steady_clock::time_point _ackDeadline;
+  Deadline _ackDeadline;
   std::vector<bool> _wasAcked;
   std::vector<std::vector<std::byte>> _recvBuf;
   std::vector<std::vector<std::byte>> _sendBuf;

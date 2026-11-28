@@ -38,15 +38,15 @@ Result<void> UdpSocket::bind(Address localAddr) {
   return {};
 }
 
-Result<void> UdpSocket::sendTo(Address to, std::span<const std::byte> msg) {
+void UdpSocket::sendTo(Address to, std::span<const std::byte> msg) {
   if (to.port == 0 || to.port > 65535) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    throw std::make_error_code(std::errc::invalid_argument);
   }
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(to.port);
   if (inet_pton(AF_INET, to.ip.c_str(), &address.sin_addr) != 1) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    throw std::make_error_code(std::errc::invalid_argument);
   }
   ssize_t sent;
   do {
@@ -54,12 +54,11 @@ Result<void> UdpSocket::sendTo(Address to, std::span<const std::byte> msg) {
                   reinterpret_cast<const sockaddr *>(&address), sizeof(address));
   } while (sent < 0 && errno == EINTR);
   if (sent < 0) {
-    return std::unexpected(std::error_code(errno, std::generic_category()));
+    throw std::error_code(errno, std::generic_category());
   }
   if (static_cast<size_t>(sent) != msg.size()) {
-    return std::unexpected(std::make_error_code(std::errc::message_size));
+    throw std::make_error_code(std::errc::message_size);
   }
-  return {};
 }
 
 Result<size_t> UdpSocket::receiveSome(std::span<std::byte> buf, Duration timeout) {
@@ -83,9 +82,8 @@ Result<size_t> UdpSocket::receiveSome(std::span<std::byte> buf, Duration timeout
     firstAttempt = false;
     double milliseconds = std::ceil(std::chrono::duration<double, std::milli>(remaining).count());
     // Clamp long waits to poll's range; zero still makes one nonblocking attempt.
-    int wait = milliseconds <= 0 ? 0 :
-               milliseconds >= std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() :
-               static_cast<int>(milliseconds);
+    int wait = milliseconds <= 0 ? 0 : milliseconds >= std::numeric_limits<int>::max() ? std::numeric_limits<int>::max()
+                                                                                       : static_cast<int>(milliseconds);
     pollfd socket{_sockfd, POLLIN, 0};
     int ready = poll(&socket, 1, wait);
     if (ready < 0) {
